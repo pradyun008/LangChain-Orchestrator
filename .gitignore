@@ -1,0 +1,19 @@
+# Secrets — never commit (see log.md D-014)
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor / OS / tooling
+.DS_Store
+.vscode/
+.idea/
+.claude/
