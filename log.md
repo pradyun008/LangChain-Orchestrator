@@ -3,6 +3,10 @@
 Records **why** each design choice was made. Source: `mypip_project_blueprint.pdf`.
 Each entry: context → decision → why → alternatives considered → status.
 
+**Architecture diagram:** [`docs/architecture.svg`](docs/architecture.svg) shows each file's role and how one request flows through the app.
+
+![Architecture](docs/architecture.svg)
+
 Status values: **Accepted** (taken from the blueprint as-is) · **Proposed** (a change we think the blueprint needs, not yet agreed) · **Open** (needs an answer before building).
 
 ---
@@ -169,3 +173,4 @@ All open questions are resolved. Ready to build when you are.
 - **2026-10-04:** Log created from the blueprint review. No code written yet.
 - **2026-10-04:** Decided P-001 (LangChain loop) and P-004 (Python 3.12+). Added D-011 (follow-ups) and D-012 (routing for questions like "explain").
 - **2026-10-04:** Added D-013 (Groq only) and D-014 (API-key security). Made P-002 and P-003 required.
+- **2026-10-04:** Added the architecture diagram (`docs/architecture.svg`) and linked it here.
