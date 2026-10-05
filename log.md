@@ -181,6 +181,65 @@ Build a FastAPI endpoint that uses LangChain to orchestrate LLM queries and stre
 - **One generic tool:** Not separate `differentiate` / `integrate` / `solve` tools. The model already knows SymPy syntax, and a single tool keeps routing simple (D-001).
 - **Status:** Accepted (2026-10-04).
 
+### D-023 · What `orchestrator.py` is (and isn't)
+- **Decision:** `orchestrator.py` is **plumbing plus instructions**. It builds the model, writes the system prompt, runs the loop, and carries messages back and forth. The **model** reads the request, decides whether it needs maths, translates the maths into SymPy syntax, combines steps, and fixes its own expressions after an error. The loop's job is to make all of that possible: run the tools, send the results and errors back, and count iterations.
+- **What a tool call really is:** The model only generates text. A tool call is the model **writing a structured request** (JSON: tool name + arguments). Groq labels that output as a tool call, and **our code** reads it and runs the Python function. The model never executes anything.
+- **Status:** Accepted (2026-10-05).
+
+### D-024 · History = last 10 exchanges (clarifies D-011)
+- **Decision:** `max_history_turns=10` means **10 exchanges**. One exchange is a user message plus the assistant's reply, so that's up to 20 messages. "That" can refer to anything inside that window; anything older is forgotten.
+- **Client history is untrusted:** Only the `user` and `assistant` roles are accepted. A client can never send a `system` message to override our rules. Each history message has a length cap.
+- **Status:** Accepted (2026-10-05).
+
+### D-025 · Mixed questions, and flagging facts
+- **Context:** Example: "How many revolutions has France had, and what was the ratio of rich to poor deaths?" That's partly general knowledge and partly maths.
+- **Decision:** No separate splitting step. In one answer, the model writes the general part from its own knowledge and calls `calculate_math` for the maths (D-012).
+- **The catch:** The tool guarantees the **arithmetic, not the facts**. Numbers fed into it come from the model's memory and may be wrong or invented. Exact maths on invented inputs is precise nonsense.
+- **Facts rule (system prompt):** *"When a number or fact comes from your own knowledge rather than a tool, say so and call it an estimate. If reliable data doesn't exist, say that plainly instead of inventing figures. Never present an invented number as fact."* We have no search tool, so this rule is the only safeguard.
+- **Status:** Accepted (2026-10-05).
+
+### D-026 · Streaming: text goes out live, tool calls are read from the finished message
+- **Context:** Groq streams everything token by token, including tool-call JSON, which arrives as fragments (`{"expr` … `ession": "1 +` … ` 2"}`). A half-written tool call can't be run.
+- **Decision:**
+  - `on_chat_model_stream` → forward each **text** chunk to the user immediately. Half a sentence is still useful to read.
+  - `on_chat_model_end` → this event carries the **complete, already-merged message**. Read `.tool_calls` from it. We write no merging code ourselves.
+  - Raw tool-call data is **never** streamed as text. The user only sees `tool_start` / `tool_end` events.
+- **Message bookkeeping:** After running tools, append the model's tool-call message **and** one `ToolMessage` per call with the matching `tool_call_id`. If either is missing, Groq rejects the next request.
+- **Bad tool calls** (an unknown tool name, missing arguments): return an `Error: ...` as the tool result; don't crash.
+- **Status:** Accepted (2026-10-05).
+
+### D-027 · Iteration cap: one final answer without tools
+- **When the cap gets hit:** a model stuck on the same broken expression, a genuinely long multi-step problem, or repeated timeouts (worst case 5 × 5s = 25s of waiting).
+- **Options considered:** (A) a hard stop with an error, which throws away all the partial work; **(B) one final model call with tools switched off**; (C) a silent stop, which is confusing.
+- **Decision: B.** After the 5th iteration:
+  1. Stream a `notice` event ("tool limit reached") so a client UI can show it.
+  2. Append the instruction: *"Tool limit reached. Answer with the results you have. Clearly say what you couldn't compute. Do NOT guess those values."*
+  3. Call the model once more with `tool_choice="none"` and stream its answer.
+- **Extra guard: no repeated expressions within a request.** Keep a per-request `{expression: result}` record. If the model sends an expression it already tried, return the saved result instantly with a note: *"already tried; use a different approach"*. A repeated timeout then costs 0s, not another 5s, and a stuck model gets nudged to try something new. It still costs an iteration, so the cap stays meaningful.
+- **Status:** Accepted (2026-10-05).
+
+### D-028 · Groq-specific resilience
+- **`tool_use_failed`:** Llama on Groq sometimes writes a tool call as malformed text, and Groq returns a 400 with `tool_use_failed`. **Retry the model call once.** If it fails again, let the error propagate to `main.py`, which sends the client a generic error.
+- **Rate limits:** The free tier returns 429 under load. Set `ChatGroq(max_retries=2)` so short bursts are absorbed automatically.
+- **Parallel tool calls:** Run them one after another (there's a single worker), but count them as one iteration (D-015).
+- **Status:** Accepted (2026-10-05).
+
+### D-029 · Known limitation: code can't force Llama to use the tool
+- **Problem:** Llama's output is just text. If it writes "453 × 22 = 9966" in a sentence without calling the tool, our code can't tell head-maths apart from ordinary prose. The decision to use the tool happens **inside the model**, before any token reaches us. The system prompt makes skipping rare but can't make it impossible.
+- **Options considered:**
+  1. **Force a tool call every time (`tool_choice="required"`).** Rejected. It would force a tool call on general questions too, and avoiding that would need the classifier step D-001 removed.
+  2. **Check the maths in the text after the fact** (regex for `a op b = c`, recompute with SymPy). Deferred. The text has already been streamed before we can check it, and maths written in prose ("about two-thirds") is too messy to match reliably. A possible later improvement.
+  3. **Make it visible.** Accepted. Every real tool use emits `tool_start` / `tool_end`, so a UI can show a "calculated" badge only when the tool actually ran. Numbers without a badge are visibly unverified.
+  4. **Measure it.** Accepted. `tests/test_tool_usage.py` will run 20–30 maths questions against the **real** model and report the **tool-skip rate**. If the rate is high, strengthen the prompt and measure again.
+- **Already in our favour:** temperature 0; a 70B model that follows instructions well; a firm prompt rule ("Never do arithmetic in your head"); a docstring that opens with "Use this for ANY arithmetic".
+- **Principle:** The prompt **steers**; code **enforces** only what must always hold (validation, the iteration cap, roles, key safety). Using the tool is a matter of steering, so we measure it rather than claim it's guaranteed.
+- **Status:** Accepted as a known limitation (2026-10-05).
+
+### D-030 · Llama decides when it's finished
+- **Clarification:** The loop never tells Llama to "give the final version". After each tool run, we resend the whole conversation plus the result, and **Llama** decides whether to call another tool or answer. The loop ends when Llama replies with **no tool request**. The only time our code adds a "wrap it up" instruction is at the iteration cap (D-027).
+- **Errors aren't dead ends:** Validation errors, calculation errors and timeouts all go back to Llama as tool results; Llama chooses the next step. Combined with D-027, **every request ends with an answer**, never a silent failure. (A Groq/network failure is the exception: that becomes a generic `error` event, D-014 #3.)
+- **Status:** Accepted (2026-10-05).
+
 ---
 
 ## Proposed changes (gaps found while reviewing the blueprint)
@@ -251,6 +310,10 @@ All open questions are resolved. Ready to build when you are.
 - **2026-10-04:** Decided P-001 (LangChain loop) and P-004 (Python 3.12+). Added D-011 (follow-ups) and D-012 (routing for questions like "explain").
 - **2026-10-04:** Added D-013 (Groq only) and D-014 (API-key security). Made P-002 and P-003 required.
 - **2026-10-04:** Added D-015 (definition of a tool iteration).
+- **2026-10-05:** Implemented `orchestrator.py` (agent loop: D-023 to D-030) and `main.py` (validation, typed SSE, generic errors, worker lifespan). Verified with a scripted fake model: general, maths, validation retry, parallel calls, iteration cap + repeat guard, bad tool calls, `tool_use_failed` retry, upstream failure (key never leaks), history trimming, HTTP 400/422. Not yet run against real Groq (no key in the dev environment).
+- **2026-10-05:** Added D-030 (Llama decides when it's finished). Added "The whole thing in one go" and "Common misunderstandings" to how_things_work.md.
+- **2026-10-05:** Added D-029 (known limitation: tool use can't be forced; plan to measure it).
+- **2026-10-05:** Orchestrator design settled: D-023 to D-028 (role of the orchestrator, 10-exchange history, the facts rule, streaming and tool-call assembly, iteration cap option B, Groq retries).
 - **2026-10-04:** Implemented `tools.py` + `math_engine.py`. Amended D-022 (the split, and the macOS memory-limit caveat).
 - **2026-10-04:** Tool design settled: D-016 (model translates, tool checks), D-017 (three-layer parsing; corrects P-002), D-018 (allowed names), D-019 (`^` allowed, implicit multiplication rejected), D-020 (persistent worker), D-021 (output format), D-022 (scope of `tools.py`).
 - **2026-10-04:** Added the architecture diagram (`docs/architecture.svg`) and linked it here.
