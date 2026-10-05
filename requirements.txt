@@ -1,0 +1,8 @@
+# requirements.txt — dependencies (Python 3.12+, see P-004)
+#
+# TODO: list these, pinning upper bounds or using a lockfile (P-008):
+#   fastapi, uvicorn[standard], langchain-core, langchain-groq,
+#   sympy, pydantic-settings
+#   dev/test: pytest, pytest-asyncio, httpx
+# NOTE: python-dotenv isn't needed. pydantic-settings reads .env itself.
+# NOTE: do NOT add langchain-openai (D-013).
